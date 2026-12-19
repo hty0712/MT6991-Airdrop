@@ -310,7 +310,8 @@ fn verify_legacy_rsa_signature(
     use rsa::traits::PublicKeyParts;
 
     let parsed = rustls::server::ParsedCertificate::try_from(cert).ok()?;
-    let key = rsa::PublicKey::from_public_key_der(parsed.subject_public_key_info().as_ref()).ok()?;
+    let key =
+        rsa::RsaPublicKey::from_public_key_der(parsed.subject_public_key_info().as_ref()).ok()?;
     if key.n().bits() != 1024 {
         return None;
     }
@@ -332,7 +333,7 @@ fn verify_legacy_rsa_signature(
     verified.then(HandshakeSignatureValid::assertion)
 }
 
-fn verify_pss<D>(key: &rsa::PublicKey, msg: &[u8], signature: &[u8]) -> bool
+fn verify_pss<D>(key: &rsa::RsaPublicKey, msg: &[u8], signature: &[u8]) -> bool
 where
     D: sha2::digest::Digest + sha2::digest::FixedOutputReset,
 {
