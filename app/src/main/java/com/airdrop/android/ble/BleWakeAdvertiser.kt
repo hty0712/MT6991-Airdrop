@@ -31,6 +31,12 @@ object BleWakeAdvertiser {
     private const val VERSION_3 = 0x40
     private const val VERSION_3_MARKER = 0x03
 
+    /**
+     * iOS 12 and older only understand advert version 1: eight zero bytes, a version byte of 1, then the
+     * contact hashes. The version 3 layout (0x40 tag ... 0x03) is ignored by them, so advertise both.
+     */
+    private const val VERSION_1_MARKER = 0x01
+
     private const val MAX_HOLD_MS = 10 * 60_000L
 
     private const val SWEEP_MS = 5_000L
@@ -62,6 +68,8 @@ object BleWakeAdvertiser {
     private var handler: Handler? = null
     private var advertiser: BluetoothLeAdvertiser? = null
     private var callback: AdvertiseCallback? = null
+    private var legacyAdvertiser: BluetoothLeAdvertiser? = null
+    private var legacyCallback: AdvertiseCallback? = null
     @Volatile private var running = false
     private var startedAt = 0L
     private var retries = 0
@@ -82,15 +90,30 @@ object BleWakeAdvertiser {
         p[2] = VERSION_3.toByte()
         Random.nextBytes(p, 3, 6)
         p[6] = 0; p[7] = 0; p[8] = 0
-        val hashes = AppleIdentity.bleHashes ?: contactHashes
         // The version 3 marker sits after the three-byte tag and four zero bytes, followed by the four
         // two-byte contact hashes (zero when no identity is imported).
         p[10] = VERSION_3_MARKER.toByte()
+        fillHashes(p)
+        return p
+    }
+
+    /** The version 1 layout that iOS 12 and older Apple devices understand. */
+    fun legacyPayload(): ByteArray {
+        val p = ByteArray(20)
+        p[0] = AIRDROP_TLV.toByte()
+        p[1] = AIRDROP_TLV_LEN.toByte()
+        // Eight zero bytes (bytes 2..9), then the version byte (byte 10).
+        p[10] = VERSION_1_MARKER.toByte()
+        fillHashes(p)
+        return p
+    }
+
+    private fun fillHashes(p: ByteArray) {
+        val hashes = AppleIdentity.bleHashes ?: contactHashes
         if (hashes != null && hashes.length == 16) {
             // With an imported identity: a Contacts Only device wakes only for hashes it knows.
             for (i in 0 until 8) p[11 + i] = hashes.substring(i * 2, i * 2 + 2).toInt(16).toByte()
         }
-        return p
     }
 
     /**
@@ -202,6 +225,50 @@ object BleWakeAdvertiser {
         .setTimeout(0)
         .build()
 
+    /**
+     * A second advertisement in the version 1 layout, beside the version 3 one. It has no rotating tag,
+     * so it only needs starting once per advertising session. When the controller refuses a second
+     * advertiser the version 3 one keeps working as before.
+     */
+    private fun startLegacy(adv: BluetoothLeAdvertiser) {
+        if (legacyCallback != null) return
+        val bytes = legacyPayload()
+        val cb = object : AdvertiseCallback() {
+            override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
+                onThread {
+                    if (legacyCallback !== this) {
+                        runCatching { adv.stopAdvertising(this) }
+                        return@onThread
+                    }
+                    DiagLog.i(TAG, "$MARK advertising legacy AirDrop wake (version 1, iOS 12): payload=${hex(bytes)}")
+                }
+            }
+
+            override fun onStartFailure(errorCode: Int) {
+                onThread {
+                    if (legacyCallback !== this) return@onThread
+                    legacyCallback = null; legacyAdvertiser = null
+                    DiagLog.w(TAG, "$MARK legacy AirDrop wake start failed: ${failureName(errorCode)}")
+                }
+            }
+        }
+        legacyCallback = cb
+        legacyAdvertiser = adv
+        try {
+            adv.startAdvertising(advertiseSettings(), advertiseData(bytes), cb)
+        } catch (t: Throwable) {
+            legacyCallback = null; legacyAdvertiser = null
+            DiagLog.w(TAG, "$MARK legacy AirDrop wake start threw: $t")
+        }
+    }
+
+    private fun stopLegacy() {
+        val adv = legacyAdvertiser
+        val cb = legacyCallback
+        legacyAdvertiser = null; legacyCallback = null
+        stopAdvertisement(adv, cb)
+    }
+
     private fun beginInner(ctx: Context, reason: String, why: String, quiet: Boolean = false) {
         if (!permissions(ctx)) {
             DiagLog.w(TAG, "$MARK cannot advertise ($why for $reason): BLUETOOTH_ADVERTISE/BLUETOOTH_CONNECT not granted")
@@ -252,6 +319,7 @@ object BleWakeAdvertiser {
                         )
                     }
                     armSweep()
+                    startLegacy(adv)
                     handler?.removeCallbacks(rotate)
                     handler?.postDelayed(rotate, ROTATE_MS)
                 }
@@ -264,6 +332,7 @@ object BleWakeAdvertiser {
                             if (callback !== this) return@onThread
                             running = true; startedAt = SystemClock.elapsedRealtime(); retries = 0
                             DiagLog.w(TAG, "$MARK start answered ALREADY_STARTED; advertisement is up, keeping ${holds.size} hold(s)")
+                            startLegacy(adv)
                             armSweep()
                             handler?.removeCallbacks(rotate)
                             handler?.postDelayed(rotate, ROTATE_MS)
@@ -291,6 +360,7 @@ object BleWakeAdvertiser {
     }
 
     private fun fail(adapterOff: Boolean) {
+        stopLegacy()
         handler?.removeCallbacks(rotate)
         if (holds.isEmpty()) { scheduleIdle(); return }
         if (callback != null && !running) {
@@ -319,6 +389,7 @@ object BleWakeAdvertiser {
             DiagLog.i(TAG, "$MARK advertising stopped after ${secs}s ($why, holdsEmpty=$held)")
         }
         running = false; startedAt = 0L; retries = 0
+        stopLegacy()
         stopAdvertisement(adv, cb)
         scheduleIdle()
     }
@@ -417,6 +488,7 @@ object BleWakeAdvertiser {
                         return@onThread
                     }
                     advertiser = adv; callback = this; startedAt = SystemClock.elapsedRealtime(); retries = 0
+                    startLegacy(adv)
                     handler?.removeCallbacks(rotate)
                     handler?.postDelayed(rotate, ROTATE_MS)
                     // Let the old device overlap briefly: the new one is known before the old one expires.
