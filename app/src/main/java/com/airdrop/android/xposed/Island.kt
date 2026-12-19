@@ -85,7 +85,12 @@ object Island {
 
     private val streamBoxes = ConcurrentHashMap<String, File>()
 
+    private fun helperAvailable(): Boolean = runCatching {
+        File(module.moduleApplicationInfo.nativeLibraryDir, "libairid.so").let { it.isFile && it.canExecute() }
+    }.getOrDefault(false)
+
     internal fun streamFile(mac: String, paths: List<String>, urls: List<String>, size: Long, fromApp: Boolean): Boolean {
+        if (!helperAvailable()) return false
         if (!com.airdrop.android.daemon.streamSingle(mac, size, paths.size, urls.size) || bridgeToken() == null) return false
         // Resolve in the share app's namespace. The helper need not traverse our private cache.
         val source = runCatching { android.system.Os.readlink(paths.single()) }.getOrNull()

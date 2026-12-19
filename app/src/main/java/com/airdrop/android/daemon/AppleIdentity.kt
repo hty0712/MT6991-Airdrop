@@ -51,6 +51,12 @@ object AppleIdentity {
     private val prefs get() = app.getSharedPreferences("identity", Context.MODE_PRIVATE)
 
     private val bin get() = app.applicationInfo.nativeLibraryDir + "/libairid.so"
+
+    /** Whether the bundled identity/stream helper is present in this APK. */
+    fun helperAvailable(): Boolean = ::app.isInitialized && runCatching {
+        File(bin).let { it.isFile && it.canExecute() }
+    }.getOrDefault(false)
+
     private val dir get() = File(app.filesDir, "identity")
     private val contactsFile get() = File(app.filesDir, "contacts.sha256")
     private val proxyLog get() = File(app.filesDir, "airid-proxy.log")

@@ -1373,7 +1373,7 @@ object Hub {
         Thread({
             try {
                 // An already running older share module only supplied the staged path.
-                if (publicPeer && size <= 0) return@Thread sendViaDaemon(mac, watch, paths)
+                if (publicPeer && (size <= 0 || !AppleIdentity.helperAvailable())) return@Thread sendViaDaemon(mac, watch, paths)
                 val items = if (publicPeer) panelArguments(paths.single(), source, size) else paths + urls
                 AppleIdentity.send(to, items, { watch.preparation.cancelled }) { state, sent, total, error ->
                     if (publicPeer && state == SendState.Failed && error == "panel_open_failed") {
