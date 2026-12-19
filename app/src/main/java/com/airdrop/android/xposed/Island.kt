@@ -95,7 +95,7 @@ object Island {
         // Resolve in the share app's namespace. The helper need not traverse our private cache.
         val source = runCatching { android.system.Os.readlink(paths.single()) }.getOrNull()
             ?.takeIf { com.airdrop.android.daemon.daemonReadsInPlace(it) }
-        if (fromApp) streamBoxes[mac] = requireNotNull(File(paths.single()).parentFile)
+        if (fromApp) streamBoxes[mac] = requireNotNull(File(storagePath(paths.single())).parentFile)
         relay(org.json.JSONObject().put("ev", "stream_send").put("mac", mac)
             .put("path", source).put("size", size)
             .put("paths", org.json.JSONArray(paths)).put("from_app", fromApp).toString())
@@ -287,9 +287,30 @@ object Island {
         client.send(Cmd.status())
     }
 
+    /**
+     * Where the share app stages files for the daemon. The daemon only takes files under `/data/media/0`
+     * (see the outbox patch), so stage in the app's external cache: its `/storage/emulated/0/Android/data/...`
+     * path is the same tree as `/data/media/0/Android/data/...`, which both the daemon and the helper accept.
+     */
+    internal fun shareSendBox(ctx: Context): File = File(ctx.externalCacheDir ?: ctx.cacheDir, "owly-send")
+
+    /**
+     * The path the daemon/helper must be given for a file created through `/storage/emulated/0`: they check
+     * the canonical `/data/media/0/...` tree, and `/storage/emulated/0` is a FUSE mount (not a link), so the
+     * path must be spelled that way.
+     */
+    internal fun mediaDataPath(path: String): String =
+        if (path.startsWith("/storage/emulated/0/")) "/data/media/0/" + path.removePrefix("/storage/emulated/0/") else path
+
+    /** The inverse of [mediaDataPath], for paths this process deletes itself. */
+    internal fun storagePath(path: String): String =
+        if (path.startsWith("/data/media/0/")) "/storage/emulated/0/" + path.removePrefix("/data/media/0/") else path
+
     private fun cleanStaleSendDirs() = runCatching {
         val cutoff = System.currentTimeMillis() - 6 * 3_600_000L
-        File(app.cacheDir, "owly-send").listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.deleteRecursively() }
+        listOf(File(app.cacheDir, "owly-send"), shareSendBox(app)).forEach { dir ->
+            dir.listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.deleteRecursively() }
+        }
     }
 
     @Volatile private var sessionOn: Boolean? = null
@@ -581,7 +602,7 @@ object Island {
         val cancelled = { (cancelledAt[mac] ?: 0L) >= asked }
         relay(org.json.JSONObject().put("ev", "transfer").put("mac", mac).put("state", "asking").toString())
         stager.execute {
-            val box = File(app.cacheDir, "owly-send/${java.util.UUID.randomUUID()}").apply { mkdirs() }
+            val box = File(shareSendBox(app), java.util.UUID.randomUUID().toString()).apply { mkdirs() }
             val paths = ArrayList<String>()
             val copy = com.airdrop.android.daemon.SendPreparation()
             preparing[mac] = copy
@@ -595,7 +616,7 @@ object Island {
                     if (!com.airdrop.android.daemon.daemonReadsInPlace(target)) error("refusing a direct path outside shared storage")
                     val link = File(box, used.claim(name))
                     android.system.Os.symlink(target, link.path)
-                    paths += link.path
+                    paths += mediaDataPath(link.path)
                 }
                 for (uri in uris) {
                     // Copied, not linked: the daemon resolves links and refuses anything in the app's own cache.
@@ -603,7 +624,7 @@ object Island {
                     val f = File(box, used.claim(nameOf(uri)))
                     val input = app.contentResolver.openInputStream(uri) ?: error("Cannot open shared file")
                     copy.copy(input, f)
-                    paths += f.path
+                    paths += mediaDataPath(f.path)
                 }
             } catch (t: Throwable) {
                 box.deleteRecursively()
@@ -624,7 +645,7 @@ object Island {
             val urls = ArrayList<String>()
             if (text.isNotEmpty()) {
                 if (com.airdrop.android.daemon.isWebUrl(text)) urls += text
-                else paths += File(box, used.claim("text.txt")).apply { writeText(text) }.path
+                else paths += mediaDataPath(File(box, used.claim("text.txt")).apply { writeText(text) }.path)
             }
             if (paths.isEmpty() && urls.isEmpty()) {
                 box.deleteRecursively()

@@ -35,6 +35,14 @@ object BleWakeAdvertiser {
 
     private const val SWEEP_MS = 5_000L
 
+    /**
+     * macOS tracks an AirDrop device through the random tag in the Type 5 advertisement and drops it
+     * ("Lost BLE device", stopping its AirDrop server and any pending transfer) about 36 s after the last
+     * new advertisement. iOS rolls this tag per advertisement; Android can only change it by restarting the
+     * advertisement, so refresh it well inside that window.
+     */
+    private const val ROTATE_MS = 10_000L
+
     private const val MAX_RETRIES = 3
     private const val RETRY_MS = 2_000L
 
@@ -68,12 +76,12 @@ object BleWakeAdvertiser {
         Random.nextBytes(p, 3, 6)
         p[6] = 0; p[7] = 0; p[8] = 0
         val hashes = AppleIdentity.bleHashes ?: contactHashes
+        // The version 3 marker sits after the three-byte tag and four zero bytes, followed by the four
+        // two-byte contact hashes (zero when no identity is imported).
+        p[10] = VERSION_3_MARKER.toByte()
         if (hashes != null && hashes.length == 16) {
             // With an imported identity: a Contacts Only device wakes only for hashes it knows.
-            p[10] = VERSION_3_MARKER.toByte()
             for (i in 0 until 8) p[11 + i] = hashes.substring(i * 2, i * 2 + 2).toInt(16).toByte()
-        } else {
-            p[9] = VERSION_3_MARKER.toByte()
         }
         return p
     }
@@ -155,7 +163,7 @@ object BleWakeAdvertiser {
 
     private var startIssuedAt = 0L
 
-    private fun begin(ctx: Context, reason: String, why: String) {
+    private fun begin(ctx: Context, reason: String, why: String, quiet: Boolean = false) {
         if (callback != null && !running && SystemClock.elapsedRealtime() - startIssuedAt > START_ANSWER_MS) {
             DiagLog.w(TAG, "$MARK previous start was never answered; abandoning it")
             val adv = advertiser; val cb = callback
@@ -168,13 +176,13 @@ object BleWakeAdvertiser {
         }
         starting = true
         try {
-            beginInner(ctx, reason, why)
+            beginInner(ctx, reason, why, quiet)
         } finally {
             starting = false
         }
     }
 
-    private fun beginInner(ctx: Context, reason: String, why: String) {
+    private fun beginInner(ctx: Context, reason: String, why: String, quiet: Boolean = false) {
         if (!permissions(ctx)) {
             DiagLog.w(TAG, "$MARK cannot advertise ($why for $reason): BLUETOOTH_ADVERTISE/BLUETOOTH_CONNECT not granted")
             holds.clear(); holdsIn.clear()
@@ -224,13 +232,17 @@ object BleWakeAdvertiser {
                         return@onThread
                     }
                     running = true; startedAt = SystemClock.elapsedRealtime(); retries = 0
-                    DiagLog.i(
-                        TAG,
-                        "$MARK advertising AirDrop wake ($why for $reason): mode=${settingsInEffect.mode} " +
-                            "tx=${settingsInEffect.txPowerLevel} connectable=${settingsInEffect.isConnectable} " +
-                            "company=${"0x%04x".format(APPLE_COMPANY_ID)} payload=${hex(bytes)}",
-                    )
+                    if (!quiet) {
+                        DiagLog.i(
+                            TAG,
+                            "$MARK advertising AirDrop wake ($why for $reason): mode=${settingsInEffect.mode} " +
+                                "tx=${settingsInEffect.txPowerLevel} connectable=${settingsInEffect.isConnectable} " +
+                                "company=${"0x%04x".format(APPLE_COMPANY_ID)} payload=${hex(bytes)}",
+                        )
+                    }
                     armSweep()
+                    handler?.removeCallbacks(rotate)
+                    handler?.postDelayed(rotate, ROTATE_MS)
                 }
             }
 
@@ -242,6 +254,8 @@ object BleWakeAdvertiser {
                             running = true; startedAt = SystemClock.elapsedRealtime(); retries = 0
                             DiagLog.w(TAG, "$MARK start answered ALREADY_STARTED; advertisement is up, keeping ${holds.size} hold(s)")
                             armSweep()
+                            handler?.removeCallbacks(rotate)
+                            handler?.postDelayed(rotate, ROTATE_MS)
                         }
                         else -> {
                             running = false
@@ -266,6 +280,7 @@ object BleWakeAdvertiser {
     }
 
     private fun fail(adapterOff: Boolean) {
+        handler?.removeCallbacks(rotate)
         if (holds.isEmpty()) { scheduleIdle(); return }
         if (callback != null && !running) {
             val adv = advertiser; val cb = callback
@@ -286,6 +301,7 @@ object BleWakeAdvertiser {
         val held = holds.isEmpty()
         val adv = advertiser
         val cb = callback
+        handler?.removeCallbacks(rotate)
         advertiser = null; callback = null
         if (running || adv != null) {
             val secs = if (startedAt > 0) (SystemClock.elapsedRealtime() - startedAt) / 1000 else 0
@@ -365,6 +381,17 @@ object BleWakeAdvertiser {
         val h = handler ?: return
         h.removeCallbacks(sweep)
         if (running || holds.isNotEmpty()) h.postDelayed(sweep, SWEEP_MS)
+    }
+
+    /** Stops and restarts the advertisement with a fresh random tag, so nearby Apple devices keep seeing it. */
+    private val rotate = Runnable {
+        val ctx = app ?: return@Runnable
+        if (!running || holds.isEmpty()) return@Runnable
+        val adv = advertiser
+        val cb = callback
+        advertiser = null; callback = null; running = false
+        stopAdvertisement(adv, cb)
+        begin(ctx, holds.first(), "refreshing the advertising tag", quiet = true)
     }
 
     private val sweep = Runnable {

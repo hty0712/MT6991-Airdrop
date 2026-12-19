@@ -363,7 +363,7 @@ object SharePanel {
         val viaIdentity = key in identityKeys
         if (viaIdentity) identitySends += key else identitySends -= key
         module.log(Log.INFO, Module.TAG, "panel send to ${com.airdrop.android.daemon.Redact.mac(key.removePrefix(PREFIX))} via ${if (viaIdentity) "the Apple ID (app)" else "the daemon"}", null)
-        val box = File(app.cacheDir, "owly-send/${UUID.randomUUID()}")
+        val box = File(Island.shareSendBox(app), UUID.randomUUID().toString())
         outgoing[key] = box; BleWakeAdvertiser.start("panel", 300_000); show(key, "TRANSIT_WAIT", "Preparing", 0)
         files.execute {
             try {
@@ -400,7 +400,7 @@ object SharePanel {
                         // A gallery file is linked, not copied: the daemon reads it in place as root.
                         val direct = directSource(uri, info)
                         if (direct != null && runCatching { android.system.Os.symlink(direct, file.path); true }.getOrDefault(false)) {
-                            paths.add(file.path)
+                            paths.add(Island.mediaDataPath(file.path))
                             return@forEachIndexed
                         }
                         val linked = task.stage(app.contentResolver, uri, size, file, link = { source, length ->
@@ -408,10 +408,10 @@ object SharePanel {
                             if (ok && uris.size == 1) totalBytes = length
                             ok
                         })
-                        paths.add(file.path)
+                        paths.add(Island.mediaDataPath(file.path))
                         if (!linked && uris.size == 1) totalBytes = file.length()
                     }
-                    if (uris.isEmpty() && text.isNotBlank()) paths.add(File(box, used.claim("text.txt")).apply { writeText(text) }.path)
+                    if (uris.isEmpty() && text.isNotBlank()) paths.add(Island.mediaDataPath(File(box, used.claim("text.txt")).apply { writeText(text) }.path))
                 }
                 check(paths.isNotEmpty() || urls.isNotEmpty()) { "Nothing shared" }
                 val command = Cmd.send(key.removePrefix(PREFIX), paths, urls)

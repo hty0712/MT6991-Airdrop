@@ -198,6 +198,8 @@ object Hub {
         // In this order: the foreground-service type depends on the Bluetooth permission, and a start
         // refused in the background is allowed once the app is exempt.
         runCatching { BleWakeAdvertiser.ensurePermissions(ctx) }
+        // There may be a receive-time BLE hold to restore after the permission was granted above.
+        runCatching { syncRadio() }
         runCatching { RadioInstaller.protectApp(ctx.packageName) }
         // The share app hosts the module that raises the receive card; keep the system from restricting it.
         runCatching { RadioInstaller.protectApp(Ipc.SHARE_PKG) }
@@ -277,8 +279,12 @@ object Hub {
 
     /** Turns the radio on or off to match the receive mode and any send in progress. */
     @Synchronized private fun syncRadio() {
+        val receiving = ReceivePolicy.receiving(_receiveMode.value, identityImported())
         val want = ReceivePolicy.radioOn(_receiveMode.value, identityImported(), sendRadio)
         if (want != _airdrop.value) setAirDrop(want)
+        // Keep advertising the AirDrop wake while able to receive: nearby Apple devices track this phone
+        // through its BLE advertisement, and stop their AirDrop server once it goes quiet.
+        if (want && receiving) wakeReceiver(WAKE_RECEIVE) else sleepReceiver(WAKE_RECEIVE)
     }
 
     /** A send needs the radio; with receiving off it is brought up just for that, and requests are declined. */
@@ -433,9 +439,10 @@ object Hub {
         _idleFast.value = prefs.getBoolean(IDLE_FAST_KEY, false)
         applyIdleFast(_idleFast.value)
         busyMarker().delete()
+        // Before restoreReceiveMode(): syncing the radio starts the receive-time BLE hold.
+        BleWakeAdvertiser.attach(ctx)
         AppleIdentity.init(ctx)
         restoreReceiveMode()
-        BleWakeAdvertiser.attach(ctx)
         Notifier.init(ctx)
         // Everything that needs root runs from setRoot, once root is first seen to work.
         refreshRoot()
@@ -926,6 +933,7 @@ object Hub {
     }
 
     private const val WAKE_DISCOVER = "discover"
+    private const val WAKE_RECEIVE = "receive"
 
     private fun wakeFor(mac: String) = "send:$mac"
 
@@ -1031,8 +1039,10 @@ object Hub {
         // Only the share app's process may answer: the daemon refuses an Answer from this app
         // ("a client may not ask Answer"). The command reaches the module as a foreground broadcast, which
         // is delivered at once and thaws the share app if it was frozen.
-        if (islandSeen()) askModule(Intent().putExtra("cmd", "answer").putExtra("id", id).putExtra("accept", accept))
-        if (!islandSeen() || retry) client.send(Cmd.answer(id, accept))
+        // Always ask through the module: the daemon refuses an Answer sent by this app's uid. If the module
+        // did not answer the ping, wake the share app so the broadcast reaches it.
+        askModule(Intent().putExtra("cmd", "answer").putExtra("id", id).putExtra("accept", accept))
+        if (!islandSeen() || retry) RadioInstaller.wakeShareApp()
     }
 
     fun refreshStatus() = client.send(Cmd.status())
