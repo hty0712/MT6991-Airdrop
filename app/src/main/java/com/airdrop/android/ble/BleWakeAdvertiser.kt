@@ -43,6 +43,13 @@ object BleWakeAdvertiser {
      */
     private const val ROTATE_MS = 10_000L
 
+    /**
+     * A restarted advertisement gets a new address/tag, which Apple devices treat as a new nearby device.
+     * Keep the old one on the air this long after the new one is confirmed, so the old device expiring never
+     * leaves macOS with no device (it would stop its AirDrop server and drop transfers).
+     */
+    private const val ROTATE_OVERLAP_MS = 3_000L
+
     private const val MAX_RETRIES = 3
     private const val RETRY_MS = 2_000L
 
@@ -182,6 +189,19 @@ object BleWakeAdvertiser {
         }
     }
 
+    private fun advertiseData(bytes: ByteArray): AdvertiseData = AdvertiseData.Builder()
+        .setIncludeDeviceName(false)
+        .setIncludeTxPowerLevel(false)
+        .addManufacturerData(APPLE_COMPANY_ID, bytes)
+        .build()
+
+    private fun advertiseSettings(): AdvertiseSettings = AdvertiseSettings.Builder()
+        .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+        .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+        .setConnectable(true)
+        .setTimeout(0)
+        .build()
+
     private fun beginInner(ctx: Context, reason: String, why: String, quiet: Boolean = false) {
         if (!permissions(ctx)) {
             DiagLog.w(TAG, "$MARK cannot advertise ($why for $reason): BLUETOOTH_ADVERTISE/BLUETOOTH_CONNECT not granted")
@@ -210,17 +230,8 @@ object BleWakeAdvertiser {
         }
 
         val bytes = payload()
-        val data = AdvertiseData.Builder()
-            .setIncludeDeviceName(false)
-            .setIncludeTxPowerLevel(false)
-            .addManufacturerData(APPLE_COMPANY_ID, bytes)
-            .build()
-        val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
-            .setConnectable(true)
-            .setTimeout(0)
-            .build()
+        val data = advertiseData(bytes)
+        val settings = advertiseSettings()
 
         val cb = object : AdvertiseCallback() {
             override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
@@ -383,15 +394,64 @@ object BleWakeAdvertiser {
         if (running || holds.isNotEmpty()) h.postDelayed(sweep, SWEEP_MS)
     }
 
-    /** Stops and restarts the advertisement with a fresh random tag, so nearby Apple devices keep seeing it. */
+    /**
+     * Refreshes the random tag by starting another advertisement beside the running one, then letting the
+     * old one expire. Stopping first (even for a moment) made macOS report the old device gone, stop its
+     * AirDrop server and drop whatever transfer was in flight.
+     */
     private val rotate = Runnable {
         val ctx = app ?: return@Runnable
         if (!running || holds.isEmpty()) return@Runnable
-        val adv = advertiser
-        val cb = callback
-        advertiser = null; callback = null; running = false
-        stopAdvertisement(adv, cb)
-        begin(ctx, holds.first(), "refreshing the advertising tag", quiet = true)
+        val oldAdv = advertiser ?: return@Runnable
+        val oldCb = callback ?: return@Runnable
+        val adv = runCatching {
+            (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter?.bluetoothLeAdvertiser
+        }.getOrNull() ?: return@Runnable
+        val bytes = payload()
+        val cb = object : AdvertiseCallback() {
+            override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
+                onThread {
+                    if (callback !== oldCb) {
+                        // Stopped or replaced while this start was on its way.
+                        runCatching { adv.stopAdvertising(this) }
+                        return@onThread
+                    }
+                    advertiser = adv; callback = this; startedAt = SystemClock.elapsedRealtime(); retries = 0
+                    handler?.removeCallbacks(rotate)
+                    handler?.postDelayed(rotate, ROTATE_MS)
+                    // Let the old device overlap briefly: the new one is known before the old one expires.
+                    handler?.postDelayed(Runnable { runCatching { oldAdv.stopAdvertising(oldCb) } }, ROTATE_OVERLAP_MS)
+                }
+            }
+
+            override fun onStartFailure(errorCode: Int) {
+                onThread {
+                    if (callback !== oldCb) return@onThread
+                    // No room for a second advertisement: fall back to stop then start.
+                    advertiser = null; callback = null; running = false
+                    stopAdvertisement(oldAdv, oldCb)
+                    begin(ctx, holds.first(), "refreshing the advertising tag", quiet = true)
+                }
+            }
+        }
+        try {
+            adv.startAdvertising(advertiseSettings(), advertiseData(bytes), cb)
+        } catch (t: Throwable) {
+            DiagLog.w(TAG, "$MARK rotate start threw: $t")
+            advertiser = null; callback = null; running = false
+            stopAdvertisement(oldAdv, oldCb)
+            begin(ctx, holds.first(), "refreshing the advertising tag", quiet = true)
+            return@Runnable
+        }
+        // A start that never answers falls back to stop then start.
+        handler?.postDelayed({
+            if (callback === oldCb) {
+                DiagLog.w(TAG, "$MARK refreshed start was never answered; restarting the advertisement")
+                advertiser = null; callback = null; running = false
+                stopAdvertisement(oldAdv, oldCb)
+                begin(ctx, holds.first(), "refreshing the advertising tag", quiet = true)
+            }
+        }, START_ANSWER_MS)
     }
 
     private val sweep = Runnable {
@@ -404,7 +464,9 @@ object BleWakeAdvertiser {
         if (holds.isEmpty()) {
             end("no holds left")
         } else if (!running && ctx != null) {
-            begin(ctx, holds.first(), "sweep")
+            // Rotate briefly clears `running` while the replacement start is on its way; that is not a
+            // reason to ask for another start (it would be skipped as "already in flight" every 10 s).
+            if (callback == null) begin(ctx, holds.first(), "sweep") else armSweep()
         } else {
             armSweep()
         }

@@ -116,7 +116,8 @@ fun parseEvent(o: JSONObject): Event = when (o.optString("ev")) {
             },
             sent = o.optLong("sent"),
             total = o.optLong("total"),
-            error = o.optString("error"),
+            // JSON null comes back from optString as the word "null", which showed up as "Delivered (null)".
+            error = if (o.isNull("error")) "" else o.optString("error"),
         )
     )
     "incoming" -> Event.IncomingAsk(

@@ -1662,6 +1662,8 @@ object Hub {
                 val before = _outgoing.value[e.out.mac]
                 if (before?.state == SendState.Sending && e.out.state == SendState.Asking) return
                 if (!freshRound && before != null && !before.active && e.out.state == SendState.Asking) return
+                // The daemon's final state reaches us twice (its socket and the module's relay).
+                if (!e.out.active && before != null && !before.active && before.state == e.out.state) return
                 if (e.out.active && now - (cancelledAt[e.out.mac] ?: 0L) < 4_000L) return
                 var out = e.out
                 if (out.state == SendState.Sending) {
