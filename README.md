@@ -7,6 +7,7 @@ AirDrop for MediaTek MT6991 (Dimensity 9400+) OnePlus / OPPO devices. Send and r
 | Device | Model | Status |
 | --- | --- | --- |
 | OnePlus Pad 2 | OPD2508 | Tested |
+| OnePlus Ace 5 Ultra | PLC110 | Radio stack tested; not tested with an iPhone |
 | OPPO Find X8s | PKT110 | Not tested on hardware |
 | OPPO Find X8s+ | PLB110 | Not tested on hardware |
 

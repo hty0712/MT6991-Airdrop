@@ -45,10 +45,19 @@ android {
 }
 
 // The installer scripts live once, in src/main/radio; the APK assets are generated from them.
-val syncRadioScripts by tasks.registering(Copy::class) {
-    from("src/main/radio") { include("install.sh", "remove.sh") }
-    into(layout.buildDirectory.dir("generated/radioAssets"))
-    rename { "radio-$it" }
+val syncRadioScripts by tasks.registering {
+    val source = layout.projectDirectory.dir("src/main/radio")
+    val output = layout.buildDirectory.dir("generated/radioAssets")
+    inputs.dir(source)
+    outputs.dir(output)
+    doLast {
+        val dir = output.get().asFile
+        dir.mkdirs()
+        for (name in listOf("install.sh", "remove.sh")) {
+            val text = source.file(name).asFile.readText().replace("\r\n", "\n")
+            File(dir, "radio-$name").writeText(text)
+        }
+    }
 }
 tasks.named("preBuild") { dependsOn(syncRadioScripts) }
 
@@ -92,7 +101,11 @@ val verifyRadioAssets by tasks.registering {
             for ((name, source) in sources) {
                 val entry = checkNotNull(zip.getEntry(name)) { "Missing radio asset: $name" }
                 val contents = zip.getInputStream(entry).use { it.readBytes() }
-                check(contents.contentEquals(radio.file(source).asFile.readBytes())) {
+                val expected = radio.file(source).asFile.readBytes()
+                val normalized = if (source.endsWith(".sh")) {
+                    expected.toString(Charsets.UTF_8).replace("\r\n", "\n").toByteArray(Charsets.UTF_8)
+                } else expected
+                check(contents.contentEquals(normalized)) {
                     "Stale $name. Run python3 app/src/main/radio/package-mt6991.py"
                 }
             }

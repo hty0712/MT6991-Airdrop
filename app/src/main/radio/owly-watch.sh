@@ -160,6 +160,10 @@ start_owly() {
     cd "$MODDIR" 2>/dev/null || return 1
     sync_name
     rmmod owly_coex 2>/dev/null
+    # The daemon only loads its coexistence module for the WLAN driver build it
+    # was tested against; the module is a kretprobe on a symbol by name, so
+    # load it here for other MT6991 drivers (such as PLC110) as well.
+    [ -f "$MODDIR/owly_coex.ko" ] && insmod "$MODDIR/owly_coex.ko" 2>>"$LOG"
     if command -v nice >/dev/null 2>&1; then
         setsid nice -n -5 "$(daemon_for "$CH")" android-daemon >> "$DAEMON_LOG" 2>&1 &
     else
@@ -276,9 +280,12 @@ check_channel() {
     fi
     airdrop_connection_open && return 0
     set -- $(wifi_link wlan0)
+    wifi_desc="off"
+    [ -n "${1:-}" ] && wifi_desc="$1 MHz"
+    [ -n "${1:-}" ] && [ "${2:-0}" -gt 0 ] && wifi_desc="$1 MHz ${2} MHz wide"
     if stop_owly; then
         why=""; [ -n "$busy" ] && why="busy, "; [ "$want" = 6 ] && [ -n "${1:-}" ] && why="idle, "
-        log "channel $CH -> $want (${why}Wi-Fi ${1:-off}${1:+ MHz ${2:-?} MHz wide})"
+        log "channel $CH -> $want (${why}Wi-Fi $wifi_desc)"
         CH=$want; channel_candidate=""
         rm -f "$MARK"; idle_start_at=0; last_rx=""
     else

@@ -18,7 +18,7 @@ object RadioInstaller {
     private const val KEY_SHARE_ORIG = "share_state_original"
 
     /** The only models the bundled MT6991 radio stack may be installed on. */
-    private val MT6991_MODELS = setOf("OPD2508", "PKT110", "PLB110")
+    private val MT6991_MODELS = setOf("OPD2508", "PKT110", "PLB110", "PLC110")
 
     fun isMt6991(model: String = android.os.Build.MODEL): Boolean =
         model.uppercase(java.util.Locale.ROOT) in MT6991_MODELS

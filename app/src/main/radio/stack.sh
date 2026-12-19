@@ -39,14 +39,10 @@ reuse_loaded() {
     iw phy wonder interface add wonder0 type monitor 2>>"$LOG" || return 1
     ip link set wonder0 up 2>>"$LOG" || return 1
     iw dev wonder0 set channel "$CHAN" 2>>"$LOG" || return 1
-    iw phy wonder interface add awdl0 type monitor 2>>"$LOG" || return 1
-    ip link set awdl0 up 2>>"$LOG" || return 1
-    iw dev awdl0 set channel "$CHAN" 2>>"$LOG"
-    ip -6 addr show awdl0 2>/dev/null | grep -q inet6 || ip -6 addr add fe80::1/64 dev awdl0 2>>"$LOG"
     [ "$(cat /sys/class/net/wondertap0/operstate 2>/dev/null)" = up ] || return 1
     [ "$(cat /sys/module/wonder/parameters/opairshare_rx_nodrv 2>/dev/null || echo 0)" = 0 ] || return 1
     log "radio up on channel $CHAN on the modules already loaded"
-    echo "radio up: 2 interfaces on channel $CHAN (modules kept)"
+    echo "radio up: wonder0 on channel $CHAN (modules kept)"
 }
 
 etc_is_intact() {
@@ -58,7 +54,7 @@ preflight() {
     [ "$(id -u)" = 0 ] || { echo 'need root'; return 2; }
     etc_is_intact || { echo '/system/etc is not intact; refusing to load'; return 1; }
     case "$(getprop ro.product.model)" in
-        OPD2508|PKT110|PLB110) ;;
+        OPD2508|PKT110|PLB110|PLC110) ;;
         *) echo "unsupported model $(getprop ro.product.model)"; return 2 ;;
     esac
     loaded "$VENDOR" || { echo "$VENDOR is not loaded; start Wi-Fi once first"; return 3; }
@@ -184,15 +180,6 @@ try_up() {
     }
     iw dev wonder0 set channel "$CHAN" 2>>"$LOG"
 
-    if [ ! -e /sys/class/net/awdl0 ]; then
-        iw phy wonder interface add awdl0 type monitor 2>>"$LOG"
-    fi
-    ip link set awdl0 up 2>>"$LOG"
-    iw dev awdl0 set channel "$CHAN" 2>>"$LOG"
-    if ! ip -6 addr show awdl0 2>/dev/null | grep -q inet6; then
-        ip -6 addr add fe80::1/64 dev awdl0 2>>"$LOG"
-    fi
-
     if ! etc_is_intact; then
         log "/system/etc changed during load; unloading"
         rmmod wonder 2>/dev/null
@@ -218,11 +205,7 @@ try_up() {
         return 9
     fi
 
-    n=0
-    for i in wonder0 awdl0; do
-        [ -e /sys/class/net/$i ] && n=$((n + 1))
-    done
-    echo "radio up: $n interfaces on channel $CHAN"
+    echo "radio up: wonder0 on channel $CHAN"
     return 0
 }
 

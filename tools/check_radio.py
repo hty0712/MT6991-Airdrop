@@ -11,7 +11,13 @@ for path in radio.glob("*.sh"):
 with ZipFile(radio.parent / "assets/radio-mt6991.zip") as archive:
     assert archive.testzip() is None
     for name in ("bin/channel.sh", "bin/owly-watch.sh", "bin/speed-watch.sh", "bin/stack.sh", "bin/remove.sh", "service.sh"):
-        assert archive.read(name) == (radio / Path(name).name).read_bytes(), name
+        source = (radio / Path(name).name).read_bytes().replace(b"\r\n", b"\n")
+        assert archive.read(name) == source, name
+        assert b"\r\n" not in archive.read(name), name
+    stack = archive.read("bin/stack.sh")
+    assert b"OPD2508|PKT110|PLB110|PLC110" in stack, "PLC110 model check"
+    assert b"interface add awdl0" not in stack, "the daemon creates awdl0 as its TAP"
+    assert b"owly_coex.ko" in archive.read("bin/owly-watch.sh"), "load owly_coex without the daemon build-id gate"
     from struct import unpack_from
     mov = lambda reg, ch: (0x52800000 | reg | (ch << 5)).to_bytes(4, "little")
     for channel in (6, 44):

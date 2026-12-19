@@ -71,7 +71,7 @@ class ProtocolTest {
     }
 
     @Test fun onlySupportedModelsGetARadio() {
-        for (m in listOf("OPD2508", "opd2508", "PKT110", "PLB110")) {
+        for (m in listOf("OPD2508", "opd2508", "PKT110", "PLB110", "PLC110")) {
             assertTrue(m, RadioInstaller.isMt6991(m))
             assertEquals("radio-mt6991.zip", RadioInstaller.assetForModel(m))
         }

@@ -43,7 +43,19 @@ object LsposedSetup {
         }
     }
 
+    private fun setDefaultSyncMode() {
+        // A plain app_process has no Application resources, so Android 17's SQLiteGlobal
+        // cannot resolve its default sync mode while opening a database read-write.
+        try {
+            val field = Class.forName("android.database.sqlite.SQLiteGlobal").getDeclaredField("sDefaultSyncMode")
+            field.isAccessible = true
+            field.set(null, "FULL")
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun grant(module: String, scope: String, apk: String) {
+        setDefaultSyncMode()
         val db = SQLiteDatabase.openDatabase(DB, null, SQLiteDatabase.OPEN_READWRITE)
         try {
             db.beginTransaction()

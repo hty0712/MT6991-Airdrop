@@ -26,7 +26,8 @@ BUSY_FRESH=15
 
 # Prints "primary_mhz width_mhz center_mhz" for a connected station, nothing otherwise.
 wifi_link() {
-    iw dev "${1:-wlan0}" info 2>/dev/null | awk '
+    wf_if=${1:-wlan0}
+    link=$(iw dev "$wf_if" info 2>/dev/null | awk '
         $1 == "channel" {
             f = $3; gsub(/[^0-9]/, "", f)
             w = 0; c = 0
@@ -35,7 +36,13 @@ wifi_link() {
                 if ($i == "center1:") c = $(i + 1) + 0
             }
             if (f + 0 > 0) { print f + 0, w, c; exit }
-        }'
+        }')
+    if [ -z "$link" ]; then
+        # Some vendor drivers (MT6653 on Android 17) omit the channel from info.
+        f=$(iw dev "$wf_if" link 2>/dev/null | awk '/^[[:space:]]*freq:/ && $2+0 > 0 { print int($2); exit }')
+        [ -n "$f" ] && link="$f 0 0"
+    fi
+    [ -n "$link" ] && echo "$link"
 }
 
 wifi_freq() {

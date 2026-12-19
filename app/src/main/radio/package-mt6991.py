@@ -187,13 +187,17 @@ MODULE_PROP = "\n".join(
     [
         "id=owly",
         "name=AirDrop (MT6991)",
-        "version=1.0.36-mt6991",
-        "versionCode=136",
+        "version=1.0.37-mt6991",
+        "versionCode=137",
         "author=happybear; kernel stack ported from OPAirDrop (TimelessU/Weverses)",
-        "description=AirDrop for MediaTek MT6991 devices: OnePlus Pad 2, OPPO Find X8s and X8s+.",
+        "description=AirDrop for MediaTek MT6991 devices: OnePlus Pad 2, OnePlus Ace 5 Ultra, OPPO Find X8s and X8s+.",
         "",
     ]
 ).encode()
+
+def read_unix(path: Path) -> bytes:
+    """Reads a script or config with LF endings even on a CRLF checkout."""
+    return path.read_bytes().replace(b"\r\n", b"\n")
 
 def strip_hash_comments(data: bytes) -> bytes:
     out = []
@@ -259,9 +263,9 @@ def main() -> None:
                     #   python -m ziglang cc -target aarch64-linux-musl -static -O2 -s -o speed-vcmd.bin speed-vcmd.c
                     data = (source / "speed-vcmd.bin").read_bytes()
                 elif entry.filename == "service.sh":
-                    data = (source / "service.sh").read_bytes()
+                    data = read_unix(source / "service.sh")
                 elif entry.filename in {"bin/owly-watch.sh", "bin/stack.sh", "bin/speed-watch.sh"}:
-                    data = (source / Path(entry.filename).name).read_bytes()
+                    data = read_unix(source / Path(entry.filename).name)
                 elif entry.filename == "module.prop":
                     data = MODULE_PROP
                 elif entry.filename.endswith((".sh", ".toml")):
@@ -270,7 +274,7 @@ def main() -> None:
             for script in ("remove.sh", "channel.sh"):
                 info = ZipInfo("bin/" + script)
                 info.external_attr = 0o755 << 16
-                new.writestr(info, (source / script).read_bytes(), compress_type=ZIP_DEFLATED)
+                new.writestr(info, read_unix(source / script), compress_type=ZIP_DEFLATED)
             for channel in PROFILE_CHANNELS:
                 new.writestr(ZipInfo(f"profiles/{channel}/owly"), channel_daemon(daemon, channel), compress_type=ZIP_DEFLATED)
                 new.writestr(ZipInfo(f"profiles/{channel}/owly_coex.ko"), old.read("owly_coex.ko"), compress_type=ZIP_DEFLATED)
