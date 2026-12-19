@@ -399,7 +399,7 @@ object BleWakeAdvertiser {
      * old one expire. Stopping first (even for a moment) made macOS report the old device gone, stop its
      * AirDrop server and drop whatever transfer was in flight.
      */
-    private val rotate = Runnable {
+    private val rotate: Runnable = Runnable {
         val ctx = app ?: return@Runnable
         if (!running || holds.isEmpty()) return@Runnable
         val oldAdv = advertiser ?: return@Runnable
@@ -454,7 +454,7 @@ object BleWakeAdvertiser {
         }, START_ANSWER_MS)
     }
 
-    private val sweep = Runnable {
+    private val sweep: Runnable = Runnable {
         val now = SystemClock.elapsedRealtime()
         holds.filter { holdsIn[it]?.let { d -> d > 0 && d <= now } == true }.forEach {
             DiagLog.i(TAG, "$MARK hold $it expired")
