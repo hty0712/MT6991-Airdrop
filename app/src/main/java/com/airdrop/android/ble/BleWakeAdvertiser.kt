@@ -63,6 +63,16 @@ object BleWakeAdvertiser {
 
     private const val SLOW_RETRY_MS = 8_000L
 
+    /**
+     * Apple's sharingd wakes for a fresh rising edge: a beacon that was already on the air before its
+     * scan began is ignored. Like NekoDrop's Windows beacon, stop advertising for a silent gap and start
+     * again when a search opens, and repeat that if nothing answers.
+     */
+    private const val REPULSE_GAP_MS = 2_500L
+    private const val REPULSE_COOLDOWN_MS = 15_000L
+    private const val WAKE_ANSWER_WAIT_MS = 8_000L
+    private const val WAKE_RETRIES = 2
+
     private var app: Context? = null
     private var thread: HandlerThread? = null
     private var handler: Handler? = null
@@ -74,6 +84,10 @@ object BleWakeAdvertiser {
     private var startedAt = 0L
     private var retries = 0
     private var grantTried = false
+    private var repulsing = false
+    private var repulseWhy = "rising edge"
+    private var lastRepulseAt = 0L
+    private var wakeTried = 0
 
     private val holdsIn = HashMap<String, Long>()
 
@@ -160,9 +174,22 @@ object BleWakeAdvertiser {
         onThread {
             holds.add(reason)
             if (holdMs > 0) holdsIn[reason] = SystemClock.elapsedRealtime() + holdMs
+            val looking = isLooking(reason)
+            if (looking) wakeTried = 0
+            if (repulsing) {
+                DiagLog.i(TAG, "$MARK hold+ $reason (holds=${holds.size}) waiting for the next advertisement")
+                return@onThread
+            }
             if (running) {
                 DiagLog.i(TAG, "$MARK hold+ $reason (holds=${holds.size}) already advertising for ${(SystemClock.elapsedRealtime() - startedAt) / 1000}s")
-                armSweep()
+                if (looking) {
+                    if (!repulse(ctx, "a search started")) {
+                        armSweep()
+                        armWakeRetry()
+                    }
+                } else {
+                    armSweep()
+                }
                 return@onThread
             }
             begin(ctx, reason, "first hold")
@@ -174,6 +201,7 @@ object BleWakeAdvertiser {
             if (!holds.remove(reason)) return@onThread
             holdsIn.remove(reason)
             DiagLog.i(TAG, "$MARK hold- $reason (holds=${holds.size})")
+            if (!lookingHeld()) handler?.removeCallbacks(wakeRetry)
             if (holds.isEmpty()) end("last hold released")
         }
     }
@@ -194,6 +222,7 @@ object BleWakeAdvertiser {
     private var startIssuedAt = 0L
 
     private fun begin(ctx: Context, reason: String, why: String, quiet: Boolean = false) {
+        if (repulsing) return
         if (callback != null && !running && SystemClock.elapsedRealtime() - startIssuedAt > START_ANSWER_MS) {
             DiagLog.w(TAG, "$MARK previous start was never answered; abandoning it")
             val adv = advertiser; val cb = callback
@@ -212,16 +241,77 @@ object BleWakeAdvertiser {
         }
     }
 
+    private fun isLooking(reason: String) = reason == "discover" || reason == "panel"
+
+    private fun lookingHeld() = holds.any { isLooking(it) }
+
+    private val repulseRestart: Runnable = Runnable {
+        repulsing = false
+        val ctx = app
+        if (ctx != null && holds.isNotEmpty()) {
+            begin(ctx, holds.first(), repulseWhy, quiet = true)
+        } else {
+            scheduleIdle()
+        }
+    }
+
+    /**
+     * Stops both advertisements for a silent gap, then starts them again. A running beacon that never
+     * changes is not noticed by an Apple device whose AirDrop scan has just begun; the fresh start is.
+     * Never interrupts a send (the receiver may be waiting for /Ask or /Upload).
+     */
+    private fun repulse(ctx: Context, why: String, ignoreCooldown: Boolean = false): Boolean {
+        if (repulsing || holds.isEmpty()) return false
+        if (holds.any { it.startsWith("send:") }) return false
+        val now = SystemClock.elapsedRealtime()
+        if (!ignoreCooldown && lastRepulseAt > 0 && now - lastRepulseAt < REPULSE_COOLDOWN_MS) return false
+        val h = handler ?: return false
+        repulsing = true
+        repulseWhy = why
+        lastRepulseAt = now
+        h.removeCallbacks(rotate)
+        h.removeCallbacks(wakeRetry)
+        val adv = advertiser
+        val cb = callback
+        val secs = if (running && startedAt > 0) (now - startedAt) / 1000 else 0
+        advertiser = null; callback = null
+        running = false; startedAt = 0L
+        DiagLog.i(TAG, "$MARK pausing advertising for ${REPULSE_GAP_MS}ms after ${secs}s ($why)")
+        stopAdvertisement(adv, cb)
+        stopLegacy()
+        h.postDelayed(repulseRestart, REPULSE_GAP_MS)
+        return true
+    }
+
+    private val wakeRetry: Runnable = Runnable {
+        val ctx = app ?: return@Runnable
+        if (!lookingHeld() || holds.isEmpty() || repulsing) return@Runnable
+        if (wakeTried >= WAKE_RETRIES) return@Runnable
+        wakeTried++
+        DiagLog.i(TAG, "$MARK no device answered the wake advertisement; re-pulsing ($wakeTried/$WAKE_RETRIES)")
+        if (!repulse(ctx, "no answer from nearby devices", ignoreCooldown = true)) {
+            DiagLog.i(TAG, "$MARK re-pulse skipped (a send is using the advertisement)")
+        }
+    }
+
+    private fun armWakeRetry() {
+        val h = handler ?: return
+        h.removeCallbacks(wakeRetry)
+        if (lookingHeld() && holds.isNotEmpty() && wakeTried < WAKE_RETRIES) {
+            h.postDelayed(wakeRetry, WAKE_ANSWER_WAIT_MS)
+        }
+    }
+
     private fun advertiseData(bytes: ByteArray): AdvertiseData = AdvertiseData.Builder()
         .setIncludeDeviceName(false)
         .setIncludeTxPowerLevel(false)
         .addManufacturerData(APPLE_COMPANY_ID, bytes)
         .build()
 
-    private fun advertiseSettings(): AdvertiseSettings = AdvertiseSettings.Builder()
+    private fun advertiseSettings(connectable: Boolean = true): AdvertiseSettings = AdvertiseSettings.Builder()
         .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
         .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
-        .setConnectable(true)
+        .setConnectable(connectable)
         .setTimeout(0)
         .build()
 
@@ -255,7 +345,8 @@ object BleWakeAdvertiser {
         legacyCallback = cb
         legacyAdvertiser = adv
         try {
-            adv.startAdvertising(advertiseSettings(), advertiseData(bytes), cb)
+            // Apple's own AirDrop advertisements are non-connectable; iOS 12 is picky about it.
+            adv.startAdvertising(advertiseSettings(connectable = false), advertiseData(bytes), cb)
         } catch (t: Throwable) {
             legacyCallback = null; legacyAdvertiser = null
             DiagLog.w(TAG, "$MARK legacy AirDrop wake start threw: $t")
@@ -322,6 +413,7 @@ object BleWakeAdvertiser {
                     startLegacy(adv)
                     handler?.removeCallbacks(rotate)
                     handler?.postDelayed(rotate, ROTATE_MS)
+                    armWakeRetry()
                 }
             }
 
@@ -336,6 +428,7 @@ object BleWakeAdvertiser {
                             armSweep()
                             handler?.removeCallbacks(rotate)
                             handler?.postDelayed(rotate, ROTATE_MS)
+                            armWakeRetry()
                         }
                         else -> {
                             running = false
@@ -383,6 +476,9 @@ object BleWakeAdvertiser {
         val adv = advertiser
         val cb = callback
         handler?.removeCallbacks(rotate)
+        handler?.removeCallbacks(repulseRestart)
+        handler?.removeCallbacks(wakeRetry)
+        repulsing = false
         advertiser = null; callback = null
         if (running || adv != null) {
             val secs = if (startedAt > 0) (SystemClock.elapsedRealtime() - startedAt) / 1000 else 0
@@ -536,9 +632,9 @@ object BleWakeAdvertiser {
         if (holds.isEmpty()) {
             end("no holds left")
         } else if (!running && ctx != null) {
-            // Rotate briefly clears `running` while the replacement start is on its way; that is not a
-            // reason to ask for another start (it would be skipped as "already in flight" every 10 s).
-            if (callback == null) begin(ctx, holds.first(), "sweep") else armSweep()
+            // Rotate and the wake repulse briefly clear `running` while the replacement start is on its
+            // way; that is not a reason to ask for another start.
+            if (repulsing || callback != null) armSweep() else begin(ctx, holds.first(), "sweep")
         } else {
             armSweep()
         }

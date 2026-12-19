@@ -676,7 +676,7 @@ const MAX_CACHE: usize = 256;
 const MAX_TTL: Duration = Duration::from_secs(120);
 
 const FIRST_QUERY: Duration = Duration::from_millis(20);
-const MAX_QUERY_INTERVAL: Duration = Duration::from_secs(10);
+const MAX_QUERY_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Browses `_airdrop._tcp` (MDNS-6).
 #[derive(Debug)]
@@ -686,6 +686,7 @@ pub struct Browser {
     events: VecDeque<BrowseEvent>,
     next_query: Instant,
     interval: Duration,
+    query_step: u64,
 }
 
 impl Browser {
@@ -695,7 +696,8 @@ impl Browser {
             hosts: Vec::new(),
             events: VecDeque::new(),
             next_query: now + FIRST_QUERY,
-            interval: Duration::from_secs(1),
+            interval: Duration::from_millis(500),
+            query_step: 0,
         }
     }
 
@@ -718,29 +720,43 @@ impl Browser {
         expiries.chain(hosts).fold(self.next_query, Instant::min)
     }
 
-    /// Expires stale records, and returns a query to multicast if one is due.
-    pub fn on_timer(&mut self, now: Instant) -> Option<Vec<u8>> {
+    /// Expires stale records, and returns a query to send if one is due. The
+    /// flag is true when the query should come from an ephemeral port, so an
+    /// Apple responder answers with a legacy unicast reply (RFC 6762 §6.7).
+    /// Queries rotate: QU on 5353, QU from an ephemeral port, QU on 5353, and
+    /// finally an ordinary QM query. Some Apple AWDL responders ignore
+    /// QM-only questions, while others answer only multicast QM.
+    pub fn on_timer_for_send(&mut self, now: Instant) -> Option<(Vec<u8>, bool)> {
         self.expire(now);
         if now < self.next_query {
             return None;
         }
         self.next_query = now + self.interval;
         self.interval = (self.interval * 2).min(MAX_QUERY_INTERVAL);
-        Some(self.query())
+        let step = self.query_step;
+        self.query_step = self.query_step.wrapping_add(1);
+        let ephemeral = step % 4 == 1;
+        let unicast = step % 4 != 3;
+        Some((self.query(unicast), ephemeral))
     }
 
-    fn query(&self) -> Vec<u8> {
+    /// Expires stale records, and returns a query to multicast if one is due.
+    pub fn on_timer(&mut self, now: Instant) -> Option<Vec<u8>> {
+        self.on_timer_for_send(now).map(|(query, _)| query)
+    }
+
+    fn query(&self, unicast: bool) -> Vec<u8> {
         let mut questions = vec![Question {
             name: Name::service(),
             qtype: rtype::PTR,
-            unicast: false,
+            unicast,
         }];
         for (label, i) in &self.instances {
             if i.srv.is_none() || i.txt.is_none() {
                 questions.push(Question {
                     name: Name::instance(label),
                     qtype: rtype::ANY,
-                    unicast: false,
+                    unicast,
                 });
             }
             if let Some(srv) = &i.srv
@@ -749,7 +765,7 @@ impl Browser {
                 questions.push(Question {
                     name: srv.value.0.clone(),
                     qtype: rtype::AAAA,
-                    unicast: false,
+                    unicast,
                 });
             }
         }

@@ -215,7 +215,8 @@ object AppleIdentity {
             if (proxyPid.exists()) stopProxy()
         } else {
             val mode = if (s.contactsOnly) "contacts" else "everyone"
-            val signature = "$bin|$mode|${contactsFile.lastModified()}"
+            // Bump when the proxy or its redirect changes so an update restarts it.
+            val signature = "rules-2|$bin|$mode|${contactsFile.lastModified()}"
             if (prefs.getString("proxy", null) != signature || !proxyAlive()) {
                 stopProxy()
                 startProxy(mode)
@@ -231,11 +232,16 @@ object AppleIdentity {
         // The shell outlives the proxy so that the redirect goes away however the proxy ends.
         val script = "echo \$\$ > ${quote(proxyPid.path)}; " +
             "${quote(bin)} proxy ${quote(dir.path)} $IFACE $PROXY_PORT $mode ${quote(contactsFile.path)}; " +
-            "ip6tables -w -t mangle -D PREROUTING $RULE"
+            deleteRules()
         su("setsid sh -c ${quote(script)} </dev/null >>${quote(proxyLog.path)} 2>&1 &")
     }
 
-    private const val RULE = "-i $IFACE -p tcp --dport 8770 -j TPROXY --on-port $PROXY_PORT"
+    /** AirDrop senders dial 8770 (old iOS/macOS) or 8771 (the daemon's port); catch both. */
+    private val RULES = listOf(8770, 8771).map { "-i $IFACE -p tcp --dport $it -j TPROXY --on-port $PROXY_PORT" }
+
+    private fun deleteRules(): String = RULES.joinToString("; ") {
+        "for i in 1 2 3 4 5; do ip6tables -w -t mangle -D PREROUTING $it 2>/dev/null || break; done"
+    }
 
     private fun proxyAlive(): Boolean {
         val pid = runCatching { proxyPid.readText().trim().toInt() }.getOrNull() ?: return false
@@ -245,7 +251,7 @@ object AppleIdentity {
     private fun stopProxy() {
         val pid = runCatching { proxyPid.readText().trim().toInt() }.getOrNull()
         val kill = pid?.let { "tr '\\0' ' ' < /proc/$it/cmdline | grep -q libairid && kill -9 -- -$it; " }.orEmpty()
-        su("${kill}ip6tables -w -t mangle -D PREROUTING $RULE")
+        su("${kill}${deleteRules()}")
         proxyPid.delete()
         proxyLog.delete()
         prefs.edit().remove("proxy").apply()

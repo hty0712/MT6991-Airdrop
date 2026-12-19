@@ -23,6 +23,8 @@ tokio = [
     "dep:tempfile",
     "dep:tracing",
     "dep:nix",
+    "dep:rsa",
+    "dep:sha2",
 ]
 # An mDNS/DNS-SD responder and browser on one interface, for hosts without a
 # system responder.
@@ -36,6 +38,8 @@ getrandom = { version = "0.3", optional = true }
 # rustls's crypto provider.
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pem", "pkcs8", "std"], optional = true }
 rcgen = { version = "0.14", default-features = false, optional = true }
+rsa = { version = "0.9", features = ["pem"], optional = true }
+sha2 = { version = "0.10", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"], optional = true }
 socket2 = { version = "0.6", optional = true }
 tempfile = { version = "3", optional = true }

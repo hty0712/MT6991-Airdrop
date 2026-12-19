@@ -87,6 +87,20 @@ impl Mdns {
         UdpSocket::from_std(socket.into())
     }
 
+    /// An ephemeral-port socket for queries that ask for a unicast reply.
+    /// Apple responders may answer such questions with an RFC 6762 §6.7
+    /// legacy unicast response, which arrives here rather than on shared 5353.
+    fn ephemeral_socket(&self) -> io::Result<UdpSocket> {
+        let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+        socket.set_only_v6(true)?;
+        socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into())?;
+        socket.set_multicast_if_v6(self.scope_id)?;
+        socket.set_multicast_hops_v6(255)?;
+        socket.set_multicast_loop_v6(false)?;
+        socket.set_nonblocking(true)?;
+        UdpSocket::from_std(socket.into())
+    }
+
     fn group(&self) -> SocketAddrV6 {
         SocketAddrV6::new(MDNS_GROUP, MDNS_PORT, 0, self.scope_id)
     }
@@ -147,6 +161,8 @@ impl Mdns {
         let group = self.group();
         let mut browser = Browser::new(Instant::now());
         let mut buf = vec![0; mdns::MAX_MESSAGE];
+        let mut ephemeral = self.ephemeral_socket().ok();
+        let mut eph_buf = vec![0; mdns::MAX_MESSAGE];
         loop {
             let deadline = browser.next_timer();
             let wait = deadline.saturating_duration_since(Instant::now());
@@ -154,8 +170,14 @@ impl Mdns {
                 _ = &mut stopped => return,
                 () = events.closed() => return,
                 () = sleep(wait) => {
-                    if let Some(query) = browser.on_timer(Instant::now()) {
-                        let _ = socket.send_to(&query, group).await;
+                    if let Some((query, use_ephemeral)) = browser.on_timer_for_send(Instant::now()) {
+                        let sent = match ephemeral.as_ref().filter(|_| use_ephemeral) {
+                            Some(eph) => eph.send_to(&query, group).await.is_ok(),
+                            None => false,
+                        };
+                        if !sent {
+                            let _ = socket.send_to(&query, group).await;
+                        }
                     }
                 }
                 received = socket.recv_from(&mut buf) => {
@@ -164,6 +186,20 @@ impl Mdns {
                         continue;
                     }
                     if let Ok(message) = Message::decode(&buf[..n]) {
+                        browser.handle(&message, Instant::now());
+                    }
+                }
+                received = async {
+                    match ephemeral.as_mut() {
+                        Some(eph) => eph.recv_from(&mut eph_buf).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Ok((n, from)) = received else { continue };
+                    if self.on_this_link(from).is_none() {
+                        continue;
+                    }
+                    if let Ok(message) = Message::decode(&eph_buf[..n]) {
                         browser.handle(&message, Instant::now());
                     }
                 }

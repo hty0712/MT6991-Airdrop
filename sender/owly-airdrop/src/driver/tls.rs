@@ -1,11 +1,11 @@
 //! TLS for AirDrop: encryption only, no peer authentication (§6.1).
 //!
 //! Both sides offer TLS 1.2 and 1.3 and nothing older (TLS-1). The receiver
-//! presents a self-signed certificate made once per install, and accepts
-//! clients with or without a certificate (TLS-3). The sender checks no
-//! hostname or chain and presents no certificate (TLS-2, TLS-3). Handshake
-//! signatures are still verified, so a peer has to hold the key for the
-//! certificate it shows.
+//! presents a self-signed certificate made once per install, and does not ask
+//! clients for a certificate (older iPhones reject the request). The sender
+//! checks no hostname or chain and presents no certificate (TLS-2, TLS-3).
+//! Handshake signatures are still verified, so a peer has to hold the key for
+//! the certificate it shows.
 //!
 //! The crypto is rustls's process-wide default provider, which the
 //! application installs, for example with
@@ -23,10 +23,7 @@ use rustls::crypto::{
     CryptoProvider, WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::{
-    ClientConfig, DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme,
-};
+use rustls::{ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme};
 
 pub use rustls;
 
@@ -177,16 +174,20 @@ fn provider() -> io::Result<Arc<CryptoProvider>> {
 pub const VERSIONS: &[&rustls::SupportedProtocolVersion] =
     &[&rustls::version::TLS13, &rustls::version::TLS12];
 
-/// The receiver's configuration.
+/// The receiver's configuration. Clients are not asked for a certificate at
+/// all: an older iPhone presenting its own certificate when challenged fails
+/// the handshake ("bad certificate"), and AirDrop authentication rides on the
+/// validation record in `/Discover`, not on TLS client auth.
 pub fn server_config(identity: &Identity) -> io::Result<Arc<ServerConfig>> {
     let provider = provider()?;
-    let verifier = Arc::new(AnyClient(provider.signature_verification_algorithms));
-    let config = ServerConfig::builder_with_provider(provider)
+    let mut config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(VERSIONS)
         .map_err(io::Error::other)?
-        .with_client_cert_verifier(verifier)
+        .with_no_client_auth()
         .with_single_cert(identity.certificates(), identity.key())
         .map_err(io::Error::other)?;
+    config.max_fragment_size = None;
+    config.send_tls13_tickets = 0;
     Ok(Arc::new(config))
 }
 
@@ -246,7 +247,7 @@ impl ServerCertVerifier for AnyServer {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(message, cert, dss, &self.0)
+        verify_any_tls12_signature(message, cert, dss, &self.0)
     }
 
     fn verify_tls13_signature(
@@ -255,7 +256,7 @@ impl ServerCertVerifier for AnyServer {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(message, cert, dss, &self.0)
+        verify_any_tls13_signature(message, cert, dss, &self.0)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -263,52 +264,83 @@ impl ServerCertVerifier for AnyServer {
     }
 }
 
-/// Offers client authentication without requiring it, and accepts any
-/// certificate a client does present (TLS-3).
-#[derive(Debug)]
-struct AnyClient(WebPkiSupportedAlgorithms);
-
-impl ClientCertVerifier for AnyClient {
-    fn offer_client_auth(&self) -> bool {
-        true
+fn verify_any_tls12_signature(
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+    algorithms: &WebPkiSupportedAlgorithms,
+) -> Result<HandshakeSignatureValid, rustls::Error> {
+    let standard = verify_tls12_signature(message, cert, dss, algorithms);
+    match standard {
+        Ok(valid) => Ok(valid),
+        Err(error) => verify_legacy_rsa_signature(message, cert, dss.scheme, dss.signature(), false)
+            .ok_or(error),
     }
+}
 
-    fn client_auth_mandatory(&self) -> bool {
-        false
+fn verify_any_tls13_signature(
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+    algorithms: &WebPkiSupportedAlgorithms,
+) -> Result<HandshakeSignatureValid, rustls::Error> {
+    let standard = verify_tls13_signature(message, cert, dss, algorithms);
+    match standard {
+        Ok(valid) => Ok(valid),
+        Err(error) => verify_legacy_rsa_signature(message, cert, dss.scheme, dss.signature(), true)
+            .ok_or(error),
     }
+}
 
-    fn root_hint_subjects(&self) -> &[DistinguishedName] {
-        &[]
-    }
+/// Some older Apple devices (an iPhone on iOS 15.8 or an iPad on iOS 12)
+/// still send a self-signed certificate with a 1024-bit RSA key. The ring
+/// provider rustls uses only verifies RSA keys of 2048 bits and more, so the
+/// handshake signature of such a peer fails with `BadSignature`. Verify that
+/// signature with the `rsa` crate instead; the proof of possession is still
+/// checked, and every other key and scheme stays on rustls's own verification.
+fn verify_legacy_rsa_signature(
+    msg: &[u8],
+    cert: &CertificateDer<'_>,
+    scheme: SignatureScheme,
+    signature: &[u8],
+    tls13: bool,
+) -> Option<HandshakeSignatureValid> {
+    use rsa::pkcs8::DecodePublicKey;
+    use rsa::signature::Verifier;
+    use rsa::traits::PublicKeyParts;
 
-    fn verify_client_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _now: UnixTime,
-    ) -> Result<ClientCertVerified, rustls::Error> {
-        Ok(ClientCertVerified::assertion())
+    let parsed = rustls::server::ParsedCertificate::try_from(cert).ok()?;
+    let key = rsa::PublicKey::from_public_key_der(parsed.subject_public_key_info().as_ref()).ok()?;
+    if key.n().bits() != 1024 {
+        return None;
     }
+    let verified = match scheme {
+        SignatureScheme::RSA_PSS_SHA256 => verify_pss::<sha2::Sha256>(&key, msg, signature),
+        SignatureScheme::RSA_PSS_SHA384 => verify_pss::<sha2::Sha384>(&key, msg, signature),
+        SignatureScheme::RSA_PSS_SHA512 => verify_pss::<sha2::Sha512>(&key, msg, signature),
+        SignatureScheme::RSA_PKCS1_SHA256 if !tls13 => rsa::pkcs1v15::Signature::try_from(signature)
+            .map(|signed| rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(key.clone()).verify(msg, &signed).is_ok())
+            .unwrap_or(false),
+        SignatureScheme::RSA_PKCS1_SHA384 if !tls13 => rsa::pkcs1v15::Signature::try_from(signature)
+            .map(|signed| rsa::pkcs1v15::VerifyingKey::<sha2::Sha384>::new(key.clone()).verify(msg, &signed).is_ok())
+            .unwrap_or(false),
+        SignatureScheme::RSA_PKCS1_SHA512 if !tls13 => rsa::pkcs1v15::Signature::try_from(signature)
+            .map(|signed| rsa::pkcs1v15::VerifyingKey::<sha2::Sha512>::new(key.clone()).verify(msg, &signed).is_ok())
+            .unwrap_or(false),
+        _ => false,
+    };
+    verified.then(HandshakeSignatureValid::assertion)
+}
 
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(message, cert, dss, &self.0)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(message, cert, dss, &self.0)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.supported_schemes()
-    }
+fn verify_pss<D>(key: &rsa::PublicKey, msg: &[u8], signature: &[u8]) -> bool
+where
+    D: sha2::digest::Digest + sha2::digest::FixedOutputReset,
+{
+    use rsa::signature::Verifier;
+    let Ok(signature) = rsa::pss::Signature::try_from(signature) else {
+        return false;
+    };
+    rsa::pss::VerifyingKey::<D>::new(key.clone())
+        .verify(msg, &signature)
+        .is_ok()
 }

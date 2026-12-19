@@ -239,18 +239,29 @@ fn listen(port: u16) -> io::Result<TcpListener> {
     TcpListener::from_std(socket.into())
 }
 
-const AIRDROP_PORT: u16 = 8770;
+/// Old iOS and macOS AirDrop senders dial 8770 while the daemon's receiver
+/// listens on 8771 (the port its SRV record names). Catch both, and forward
+/// them to the daemon on its own port.
+const AIRDROP_PORTS: [u16; 2] = [8770, 8771];
+const DAEMON_PORT: u16 = 8771;
 
 fn rule(op: &str, iface: &str, port: u16) -> bool {
-    Command::new("ip6tables")
-        .args(["-w", "-t", "mangle", op, "PREROUTING", "-i", iface, "-p", "tcp", "--dport"])
-        .arg(AIRDROP_PORT.to_string())
-        .args(["-j", "TPROXY", "--on-port"])
-        .arg(port.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let mut all = true;
+    for dport in AIRDROP_PORTS {
+        let ok = Command::new("ip6tables")
+            .args(["-w", "-t", "mangle", op, "PREROUTING", "-i", iface, "-p", "tcp", "--dport"])
+            .arg(dport.to_string())
+            .args(["-j", "TPROXY", "--on-port"])
+            .arg(port.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if op != "-D" {
+            all &= ok;
+        }
+    }
+    all
 }
 
 fn listening(port: u16) -> bool {
@@ -290,8 +301,8 @@ async fn guard(dir: &Path, iface: &str, port: u16) {
             rule("-D", iface, port);
             return;
         }
-        let up = listening(AIRDROP_PORT);
-        reachable = up && (reachable || daemon(iface, AIRDROP_PORT).await.is_ok());
+        let up = listening(DAEMON_PORT);
+        reachable = up && (reachable || daemon(iface, DAEMON_PORT).await.is_ok());
         let present = rule("-C", iface, port);
         let state = if reachable {
             if present || rule("-A", iface, port) { "ACTIVE" } else { "NO_RULE" }
@@ -339,7 +350,7 @@ pub async fn run(dir: &Path, iface: &str, port: u16, contacts_only: bool, contac
         tokio::spawn(async move {
             let result = async {
                 let mut down = timeout(IDLE, acceptor.accept(stream)).await.map_err(|_| bad("idle"))??;
-                let stream = daemon(&iface, dialled).await?;
+                let stream = daemon(&iface, DAEMON_PORT).await?;
                 let mut up = connector.connect(tls::server_name(), stream).await?;
                 relay(&mut down, &mut up, &policy).await
             };
